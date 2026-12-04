@@ -1,11 +1,19 @@
 ext {
     extName = 'Wolf.com'
     extClass = '.WolfFactory'
-    extVersionCode = 3
+    extVersionCode = 48
     isNsfw = true
 }
 
 apply plugin: "kei.plugins.extension.legacy"
+
+android {
+    defaultConfig {
+        applicationIdSuffix = "ko.wolfdotcomwfwf"
+        versionCode = 48
+        versionName = "1.5.0"
+    }
+}
 
 androidComponents {
     onVariants(selector().all(), { variant ->
@@ -56,7 +64,7 @@ abstract class UpdateDomainNumberTask extends DefaultTask {
         def domainNumberFile = outputDir.get().file("DomainNumber.kt").asFile
         domainNumberFile.parentFile.mkdirs()
         domainNumberFile.withPrintWriter {
-            it.println("package eu.kanade.tachiyomi.extension.ko.wolfdotcom\n")
+            it.println("package eu.kanade.tachiyomi.extension.ko.wolfdotcomwfwf\n")
             it.println("const val DEFAULT_DOMAIN_NUMBER = \"$domainNumber\"")
         }
     }

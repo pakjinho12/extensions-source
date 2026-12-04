@@ -1,4 +1,4 @@
-package eu.kanade.tachiyomi.extension.ko.wolfdotcom
+package eu.kanade.tachiyomi.extension.ko.wolfdotcomwfwf
 
 import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.source.model.FilterList
