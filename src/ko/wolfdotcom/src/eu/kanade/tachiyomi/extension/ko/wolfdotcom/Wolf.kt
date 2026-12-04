@@ -394,8 +394,7 @@ open class Wolf(
         }.also(screen::addPreference)
     }
 
-    private fun isValidTabUrl(value: String, expectedPath: String = browsePath): Boolean =
-        isValidWfwfTabUrl(value, expectedPath)
+    private fun isValidTabUrl(value: String, expectedPath: String = browsePath): Boolean = isValidWfwfTabUrl(value, expectedPath)
 
     private var domainNumber = ""
         get() {
