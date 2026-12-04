@@ -91,8 +91,8 @@ open class Wolf(
 
         try {
             searchFilters = document.select(".filter-sec .f-row")
-                .mapNotNull rowLoop@ { row ->
-                    val options = row.select("a.ftag[href]").mapNotNull linkLoop@ { link ->
+                .mapNotNull rowLoop@{ row ->
+                    val options = row.select("a.ftag[href]").mapNotNull linkLoop@{ link ->
                         val url = link.absUrl("href").toHttpUrlOrNull() ?: return@linkLoop null
                         link to url
                     }
@@ -107,7 +107,7 @@ open class Wolf(
                         ?.key
                         ?: return@rowLoop null
 
-                    val filterOptions = options.mapNotNull optionLoop@ { (link, url) ->
+                    val filterOptions = options.mapNotNull optionLoop@{ (link, url) ->
                         val value = url.queryParameter(parameter) ?: return@optionLoop null
                         FilterData(value, link.ownText())
                     }
@@ -154,7 +154,7 @@ open class Wolf(
 
         parseSearchFilters(document)
 
-        val entries = document.select(".thumb-grid > a.t-card[href]").mapNotNull entryLoop@ { element ->
+        val entries = document.select(".thumb-grid > a.t-card[href]").mapNotNull entryLoop@{ element ->
             val mangaUrl = element.absUrl("href").toHttpUrlOrNull() ?: return@entryLoop null
             val id = mangaUrl.queryParameter("toon")?.takeIf { it.isNotBlank() } ?: return@entryLoop null
             val title = element.selectFirst(".t-title")?.text()?.takeIf { it.isNotBlank() }
@@ -190,7 +190,7 @@ open class Wolf(
             .asObservableSuccess()
             .map { response ->
                 val document = Jsoup.parse(response.body.byteStream(), "x-windows-949", searchUrl)
-                val entries = document.select(".thumb-grid > a.t-card[href]").mapNotNull entryLoop@ { element ->
+                val entries = document.select(".thumb-grid > a.t-card[href]").mapNotNull entryLoop@{ element ->
                     val mangaUrl = element.absUrl("href").toHttpUrlOrNull() ?: return@entryLoop null
                     if (!mangaUrl.encodedPath.endsWith("/$entryPath")) return@entryLoop null
 
@@ -252,7 +252,7 @@ open class Wolf(
     override fun chapterListParse(response: Response): List<SChapter> {
         val document = Jsoup.parse(response.body.byteStream(), "x-windows-949", baseUrl)
 
-        return document.select(".ep-item[href], .webtoon-bbs-list a.view_open").mapNotNull chapterLoop@ { el ->
+        return document.select(".ep-item[href], .webtoon-bbs-list a.view_open").mapNotNull chapterLoop@{ el ->
             val chapUrl = el.absUrl("href").toHttpUrlOrNull() ?: return@chapterLoop null
             val toon = chapUrl.queryParameter("toon") ?: return@chapterLoop null
             val num = chapUrl.queryParameter("num") ?: return@chapterLoop null
