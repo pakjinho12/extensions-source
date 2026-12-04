@@ -37,10 +37,14 @@ open class Wolf(
     private val browsePath: String,
     private val entryPath: String,
     private val readerPath: String,
+    private val sourceId: Long? = null,
 ) : HttpSource(),
     ConfigurableSource {
 
     override val name = "늑대닷컴 - $name"
+
+    override val id: Long
+        get() = sourceId ?: super.id
 
     override val lang = "ko"
 
@@ -59,9 +63,11 @@ open class Wolf(
     @Volatile
     private var lastDomainRefreshAt = 0L
 
-    override fun fetchPopularManga(page: Int): Observable<MangasPage> = fetchSearchManga(page, "", POPULAR)
+    override fun fetchPopularManga(page: Int): Observable<MangasPage> =
+        fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
 
-    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = fetchSearchManga(page, "", LATEST)
+    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> =
+        fetchConfiguredTab(page, PREF_LATEST_URL, LATEST, "최신")
 
     private var searchFilters: List<SearchFilter> = emptyList()
     private var filterParseError = false
@@ -147,6 +153,34 @@ open class Wolf(
         }.build()
 
         return GET(url, headers)
+    }
+
+    private fun fetchConfiguredTab(
+        page: Int,
+        preferenceKey: String,
+        fallbackFilters: FilterList,
+        tabName: String,
+    ): Observable<MangasPage> {
+        val configuredUrl = preference.getString(preferenceKey, "").orEmpty().trim()
+        if (configuredUrl.isEmpty()) {
+            return fetchSearchManga(page, "", fallbackFilters)
+        }
+
+        val url = configuredUrl.toHttpUrlOrNull()
+        if (url == null || !isValidTabUrl(configuredUrl)) {
+            throw IOException("설정한 $tabName 탭 주소를 확인해주세요.")
+        }
+
+        val request = GET(
+            url.newBuilder()
+                .setQueryParameter("pg", page.toString())
+                .build(),
+            headers,
+        )
+
+        return client.newCall(request)
+            .asObservableSuccess()
+            .map(::parseBrowsePage)
     }
 
     private fun parseBrowsePage(response: Response): MangasPage {
@@ -299,6 +333,19 @@ open class Wolf(
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        addTabUrlPreference(
+            screen,
+            PREF_POPULAR_URL,
+            "인기 탭 주소",
+            "웹브라우저에서 인기 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 인기 목록을 사용합니다.",
+        )
+        addTabUrlPreference(
+            screen,
+            PREF_LATEST_URL,
+            "최신 탭 주소",
+            "웹브라우저에서 최신 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 최신 목록을 사용합니다.",
+        )
+
         EditTextPreference(screen.context).apply {
             key = PREF_DOMAIN_NUM
             title = "도메인 번호"
@@ -312,6 +359,28 @@ open class Wolf(
                 }
             }
         }.also(screen::addPreference)
+    }
+
+    private fun addTabUrlPreference(
+        screen: PreferenceScreen,
+        key: String,
+        title: String,
+        summaryText: String,
+    ) {
+        EditTextPreference(screen.context).apply {
+            this.key = key
+            this.title = title
+            summary = summaryText
+            setOnPreferenceChangeListener { _, newValue ->
+                val value = (newValue as String).trim()
+                value.isEmpty() || isValidTabUrl(value)
+            }
+        }.also(screen::addPreference)
+    }
+
+    private fun isValidTabUrl(value: String): Boolean {
+        val url = value.toHttpUrlOrNull() ?: return false
+        return url.isHttps && url.host.matches(WFWF_HOST_REGEX) && url.encodedPath.trimEnd('/') == "/$browsePath"
     }
 
     private var domainNumber = ""
@@ -343,7 +412,24 @@ open class Wolf(
             preference.edit().putString(PREF_DOMAIN_NUM, value).apply()
 
             field = value
+            updateSavedTabUrls(value)
         }
+
+    private fun updateSavedTabUrls(number: String) {
+        val currentHost = "wfwf$number.com"
+        val editor = preference.edit()
+        var changed = false
+
+        listOf(PREF_POPULAR_URL, PREF_LATEST_URL).forEach { key ->
+            val savedUrl = preference.getString(key, "").orEmpty().toHttpUrlOrNull() ?: return@forEach
+            if (savedUrl.host.matches(WFWF_HOST_REGEX) && savedUrl.host != currentHost) {
+                editor.putString(key, savedUrl.newBuilder().host(currentHost).build().toString())
+                changed = true
+            }
+        }
+
+        if (changed) editor.apply()
+    }
 
     private fun domainNumberInterceptor(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
@@ -437,5 +523,8 @@ open class Wolf(
 
 private const val PREF_DOMAIN_NUM = "domain_number"
 private const val PREF_DOMAIN_NUM_DEFAULT = "domain_number_default"
+private const val PREF_POPULAR_URL = "popular_tab_url"
+private const val PREF_LATEST_URL = "latest_tab_url"
 private const val TELEGRAM_CHANNEL_URL = "https://t.me/s/wfwf_999"
 private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
+private val WFWF_HOST_REGEX = Regex("""^wfwf\d+\.com$""")

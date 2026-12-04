@@ -1,7 +1,7 @@
 ext {
     extName = 'Wolf.com'
     extClass = '.WolfFactory'
-    extVersionCode = 49
+    extVersionCode = 50
     isNsfw = true
 }
 
@@ -10,8 +10,8 @@ apply plugin: "kei.plugins.extension.legacy"
 android {
     defaultConfig {
         applicationIdSuffix = "ko.wolfdotcomwfwf"
-        versionCode = 49
-        versionName = "1.5.1"
+        versionCode = 50
+        versionName = "1.5.2"
     }
 }
 
