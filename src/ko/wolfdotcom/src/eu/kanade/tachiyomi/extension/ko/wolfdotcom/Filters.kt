@@ -9,27 +9,22 @@ interface UrlPartFilter {
 }
 
 class FilterData(
-    val type: String,
-    private val typeDisplayName: String? = null,
-    val value: String?,
-    private val valueDisplayName: String,
-) {
-    override fun toString(): String = "$typeDisplayName: $valueDisplayName"
-}
+    val value: String,
+    val valueDisplayName: String,
+)
 
 class SearchFilter(
+    private val parameter: String,
+    displayName: String,
     private val options: List<FilterData>,
 ) : Filter.Select<String>(
-    "필터",
-    options.map { it.toString() }.toTypedArray(),
+    displayName,
+    options.map { it.valueDisplayName }.toTypedArray(),
 ),
     UrlPartFilter {
     override fun addToUrl(url: HttpUrl.Builder) {
         val selected = options[state]
-        url.addQueryParameter("type1", selected.type)
-        selected.value?.let {
-            url.addQueryParameter("type2", it)
-        }
+        url.setQueryParameter(parameter, selected.value)
     }
 }
 

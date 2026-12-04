@@ -20,6 +20,7 @@ import keiyoushi.utils.toJsonString
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
@@ -62,7 +63,7 @@ open class Wolf(
 
     override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = fetchSearchManga(page, "", LATEST)
 
-    private var searchFilters: List<FilterData> = emptyList()
+    private var searchFilters: List<SearchFilter> = emptyList()
     private var filterParseError = false
 
     override fun getFilterList(): FilterList {
@@ -71,9 +72,7 @@ open class Wolf(
         )
 
         if (searchFilters.isNotEmpty()) {
-            filters.add(
-                SearchFilter(searchFilters),
-            )
+            filters.addAll(searchFilters)
         } else if (filterParseError) {
             filters.add(
                 Filter.Header("unable to parse filters"),
@@ -91,56 +90,52 @@ open class Wolf(
         if (searchFilters.isNotEmpty() || filterParseError) return
 
         try {
-            val displayName = document.select(".sub-tab > a").eachText()
-            assert(displayName.size == 3)
-            searchFilters =
-                document.select(".tab-day > a, .tab-genre1 > a, .tab-genre2 > a, .tab-alphabet > a")
-                    .map {
-                        val url = it.absUrl("href").toHttpUrl()
-                        val type = url.queryParameter("type1")!!
-                        FilterData(
-                            type = type,
-                            typeDisplayName = when (type) {
-                                "day", "complete" -> displayName[0]
-                                "genre" -> displayName[1]
-                                "alphabet" -> displayName[2]
-                                else -> null
-                            },
-                            value = url.queryParameter("type2"),
-                            valueDisplayName = it.ownText(),
-                        )
+            searchFilters = document.select(".filter-sec .f-row")
+                .mapNotNull rowLoop@ { row ->
+                    val options = row.select("a.ftag[href]").mapNotNull linkLoop@ { link ->
+                        val url = link.absUrl("href").toHttpUrlOrNull() ?: return@linkLoop null
+                        link to url
                     }
+
+                    val parameter = options
+                        .flatMap { (_, url) ->
+                            listOf("t1", "t2", "t3").filter { !url.queryParameter(it).isNullOrBlank() }
+                        }
+                        .groupingBy { it }
+                        .eachCount()
+                        .maxByOrNull { it.value }
+                        ?.key
+                        ?: return@rowLoop null
+
+                    val filterOptions = options.mapNotNull optionLoop@ { (link, url) ->
+                        val value = url.queryParameter(parameter) ?: return@optionLoop null
+                        FilterData(value, link.ownText())
+                    }
+
+                    if (filterOptions.isEmpty()) return@rowLoop null
+
+                    val displayName = when (parameter) {
+                        "t1" -> "요일"
+                        "t2" -> "분류"
+                        "t3" -> "장르"
+                        else -> "필터"
+                    }
+                    SearchFilter(parameter, displayName, filterOptions)
+                }
         } catch (e: Throwable) {
             Log.e(name, "error parsing filters", e)
             filterParseError = true
         }
     }
 
-    private lateinit var browseCache: List<List<BrowseItem>>
-
-    class BrowseItem(
-        val id: Int,
-        val title: String,
-        val cover: String?,
-    )
-
     override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> {
         if (query.isNotBlank()) {
             return querySearch(query)
         }
 
-        return if (page == 1) {
-            client.newCall(searchMangaRequest(page, query, filters))
-                .asObservableSuccess()
-                .map {
-                    parseBrowsePage(it)
-                    paginatedBrowsePage(0)
-                }
-        } else {
-            Observable.just(
-                paginatedBrowsePage(page - 1),
-            )
-        }
+        return client.newCall(searchMangaRequest(page, query, filters))
+            .asObservableSuccess()
+            .map(::parseBrowsePage)
     }
 
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
@@ -148,70 +143,70 @@ open class Wolf(
             filters.filterIsInstance<UrlPartFilter>().forEach { filter ->
                 filter.addToUrl(this)
             }
+            setQueryParameter("pg", page.toString())
         }.build()
 
         return GET(url, headers)
     }
 
-    private fun parseBrowsePage(response: Response) {
+    private fun parseBrowsePage(response: Response): MangasPage {
         val document = Jsoup.parse(response.body.byteStream(), "x-windows-949", baseUrl)
 
         parseSearchFilters(document)
 
-        browseCache = document.select(".webtoon-list > ul > li > a").map {
-            val id = it.absUrl("href").toHttpUrl()
-                .queryParameter("toon")!!.toInt()
+        val entries = document.select(".thumb-grid > a.t-card[href]").mapNotNull entryLoop@ { element ->
+            val mangaUrl = element.absUrl("href").toHttpUrlOrNull() ?: return@entryLoop null
+            val id = mangaUrl.queryParameter("toon")?.takeIf { it.isNotBlank() } ?: return@entryLoop null
+            val title = element.selectFirst(".t-title")?.text()?.takeIf { it.isNotBlank() }
+                ?: element.selectFirst("img[alt]")?.attr("alt")?.takeIf { it.isNotBlank() }
+                ?: return@entryLoop null
 
-            BrowseItem(
-                id = id,
-                title = it.selectFirst(".txt > .subject")!!.ownText(),
-                cover = it.selectFirst(".img > img")?.attr("data-original"),
-            )
-        }.chunked(20)
+            SManga.create().apply {
+                url = id
+                this.title = title
+                thumbnail_url = element.selectFirst("img")?.let { image ->
+                    image.absUrl("data-src").ifBlank { image.absUrl("src") }.takeIf { it.isNotBlank() }
+                }
+            }
+        }
+
+        val currentPage = response.request.url.queryParameter("pg")?.toIntOrNull() ?: 1
+        val hasNextPage = document.select(".pagi a.pg-btn[href]").any { link ->
+            link.absUrl("href").toHttpUrlOrNull()?.queryParameter("pg")?.toIntOrNull()?.let { it > currentPage } == true
+        }
+
+        return MangasPage(entries, hasNextPage)
     }
 
-    private fun paginatedBrowsePage(index: Int): MangasPage = MangasPage(
-        browseCache[index].map {
-            SManga.create().apply {
-                url = it.id.toString()
-                title = it.title
-                thumbnail_url = it.cover
-            }
-        },
-        browseCache.lastIndex > index,
-    )
-
     private val specialChars = Regex("""[^\p{InHangul_Syllables}0-9a-z ]""", RegexOption.IGNORE_CASE)
-    private val styleImage = Regex("""background-image:url\(([^)]+)\)""")
-
     private fun querySearch(query: String): Observable<MangasPage> {
         if (query.length < 2) {
             throw Exception("두 글자 이상 입력 해주세요.")
         }
         val stdQuery = query.replace(specialChars, "")
-        val searchUrl = "$baseUrl/search.html?q=${URLEncoder.encode(stdQuery, "EUC-KR")}"
+        val searchUrl = "$baseUrl/sh?q=${URLEncoder.encode(stdQuery, "EUC-KR")}"
 
         return client.newCall(GET(searchUrl, headers))
             .asObservableSuccess()
             .map { response ->
                 val document = Jsoup.parse(response.body.byteStream(), "x-windows-949", searchUrl)
-                val entries = document.select("article.searchItem")
-                    .filter { el ->
-                        el.selectFirst("a.searchLink")!!.attr("href").contains(entryPath)
-                    }
-                    .map { el ->
-                        val mangaUrl = el.selectFirst("a.searchLink")!!.absUrl("href")
-                            .toHttpUrl()
-                        SManga.create().apply {
-                            url = mangaUrl.queryParameter("toon")!!
-                            title = el.selectFirst(".searchDetailTitle")!!.text()
-                            thumbnail_url = el.selectFirst(".searchPng")
-                                ?.attr("style")
-                                ?.let {
-                                    styleImage.find(it)?.groupValues?.get(1)
-                                }
+                val entries = document.select(".thumb-grid > a.t-card[href]").mapNotNull entryLoop@ { element ->
+                    val mangaUrl = element.absUrl("href").toHttpUrlOrNull() ?: return@entryLoop null
+                    if (!mangaUrl.encodedPath.endsWith("/$entryPath")) return@entryLoop null
+
+                    val id = mangaUrl.queryParameter("toon")?.takeIf { it.isNotBlank() } ?: return@entryLoop null
+                    val title = element.selectFirst(".t-title")?.text()?.takeIf { it.isNotBlank() }
+                        ?: element.selectFirst("img[alt]")?.attr("alt")?.takeIf { it.isNotBlank() }
+                        ?: return@entryLoop null
+
+                    SManga.create().apply {
+                        url = id
+                        this.title = title
+                        thumbnail_url = element.selectFirst("img")?.let { image ->
+                            image.absUrl("data-src").ifBlank { image.absUrl("src") }.takeIf { it.isNotBlank() }
                         }
                     }
+                }
 
                 MangasPage(entries, false)
             }
@@ -227,11 +222,21 @@ open class Wolf(
     override fun mangaDetailsParse(response: Response): SManga {
         val document = Jsoup.parse(response.body.byteStream(), "x-windows-949", baseUrl)
 
+        val title = document.selectFirst(".w-title")?.text()
+            ?: document.selectFirst(".text-box h1")?.text()
+            ?: throw IOException("Unable to find manga title")
+
         return SManga.create().apply {
-            title = document.selectFirst(".text-box h1")!!.text()
-            thumbnail_url = document.selectFirst(".img-box img")?.absUrl("src")
-            description = document.selectFirst(".text-box .txt")?.text()
-            genre = document.selectFirst(".text-box .sub:has(> strong:contains(장르))")?.ownText()?.replace("/", ", ")
+            this.title = title
+            thumbnail_url = document.selectFirst(".thumb-wrap img")?.absUrl("src")
+                ?: document.selectFirst(".img-box img")?.absUrl("src")
+            description = document.selectFirst("#summary")?.text()
+                ?: document.selectFirst(".text-box .txt")?.text()
+            genre = document.select(".genre-tags .gtag").eachText()
+                .map { it.removePrefix("#") }
+                .takeIf { it.isNotEmpty() }
+                ?.joinToString(", ")
+                ?: document.selectFirst(".text-box .sub:has(> strong:contains(장르))")?.ownText()?.replace("/", ", ")
             author = document.selectFirst(".text-box .sub:has(> strong:contains(작가))")?.ownText()?.replace("/", ", ")
         }
     }
@@ -247,15 +252,21 @@ open class Wolf(
     override fun chapterListParse(response: Response): List<SChapter> {
         val document = Jsoup.parse(response.body.byteStream(), "x-windows-949", baseUrl)
 
-        return document.select(".webtoon-bbs-list a.view_open").map { el ->
-            val chapUrl = el.absUrl("href").toHttpUrl()
+        return document.select(".ep-item[href], .webtoon-bbs-list a.view_open").mapNotNull chapterLoop@ { el ->
+            val chapUrl = el.absUrl("href").toHttpUrlOrNull() ?: return@chapterLoop null
+            val toon = chapUrl.queryParameter("toon") ?: return@chapterLoop null
+            val num = chapUrl.queryParameter("num") ?: return@chapterLoop null
+            val chapterName = el.selectFirst(".ep-title")?.ownText()
+                ?: el.selectFirst(".subject")?.ownText()
+                ?: return@chapterLoop null
+
             SChapter.create().apply {
                 url = ChapterUrl(
-                    chapUrl.queryParameter("toon")!!,
-                    chapUrl.queryParameter("num")!!,
+                    toon,
+                    num,
                 ).toJsonString()
-                name = el.selectFirst(".subject")!!.ownText()
-                date_upload = dateFormat.tryParse(el.selectFirst(".date")?.text())
+                name = chapterName
+                date_upload = dateFormat.tryParse(el.selectFirst(".ep-date")?.text() ?: el.selectFirst(".date")?.text())
             }
         }
     }
@@ -277,8 +288,13 @@ open class Wolf(
     override fun pageListParse(response: Response): List<Page> {
         val document = Jsoup.parse(response.body.byteStream(), "x-windows-949", baseUrl)
 
-        return document.select(".image-view img").mapIndexed { idx, img ->
-            Page(idx, imageUrl = img.absUrl("data-original"))
+        return document.select(".vimg-area img[data-src], .image-view img").mapIndexedNotNull { idx, img ->
+            val imageUrl = img.absUrl("data-src").ifBlank { img.absUrl("src") }
+            if (imageUrl.isBlank() || imageUrl.endsWith("/assets/img/sprite.png")) {
+                null
+            } else {
+                Page(idx, imageUrl = imageUrl)
+            }
         }
     }
 
