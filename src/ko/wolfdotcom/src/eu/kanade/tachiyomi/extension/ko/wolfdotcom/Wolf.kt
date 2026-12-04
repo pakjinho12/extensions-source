@@ -63,11 +63,9 @@ open class Wolf(
     @Volatile
     private var lastDomainRefreshAt = 0L
 
-    override fun fetchPopularManga(page: Int): Observable<MangasPage> =
-        fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
+    override fun fetchPopularManga(page: Int): Observable<MangasPage> = fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
 
-    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> =
-        fetchConfiguredTab(page, PREF_LATEST_URL, LATEST, "최신")
+    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = fetchConfiguredTab(page, PREF_LATEST_URL, LATEST, "최신")
 
     private var searchFilters: List<SearchFilter> = emptyList()
     private var filterParseError = false
