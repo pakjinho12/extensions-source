@@ -19,6 +19,7 @@ import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
@@ -37,7 +38,6 @@ open class Wolf(
     private val browsePath: String,
     private val entryPath: String,
     private val readerPath: String,
-    private val completedList: Boolean = false,
 ) : HttpSource(),
     ConfigurableSource {
 
@@ -48,7 +48,7 @@ open class Wolf(
     override val baseUrl: String
         get() = "https://wfwf$domainNumber.com"
 
-    override val supportsLatest = !completedList
+    override val supportsLatest = true
 
     override val client = network.client.newBuilder()
         .addInterceptor(::domainNumberInterceptor)
@@ -60,17 +60,9 @@ open class Wolf(
     @Volatile
     private var lastDomainRefreshAt = 0L
 
-    override fun fetchPopularManga(page: Int): Observable<MangasPage> = if (completedList) {
-        fetchConfiguredTab(page, PREF_COMPLETE_URL, FilterList(), "완결")
-    } else {
-        fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
-    }
+    override fun fetchPopularManga(page: Int): Observable<MangasPage> = fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
 
-    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = if (completedList) {
-        Observable.just(MangasPage(emptyList(), false))
-    } else {
-        fetchConfiguredTab(page, PREF_LATEST_URL, LATEST, "최신")
-    }
+    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = fetchConfiguredTab(page, PREF_LATEST_URL, LATEST, "최신")
 
     private var searchFilters: List<SearchFilter> = emptyList()
     private var filterParseError = false
@@ -79,6 +71,10 @@ open class Wolf(
         val filters: MutableList<Filter<*>> = mutableListOf(
             SortFilter(),
         )
+
+        if (browsePath == WEBTOON_BROWSE_PATH) {
+            filters.add(ListTypeFilter())
+        }
 
         if (searchFilters.isNotEmpty()) {
             filters.addAll(searchFilters)
@@ -148,12 +144,19 @@ open class Wolf(
     }
 
     override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
-        val url = "$baseUrl/$browsePath".toHttpUrl().newBuilder().apply {
-            filters.filterIsInstance<UrlPartFilter>().forEach { filter ->
-                filter.addToUrl(this)
-            }
-            setQueryParameter("pg", page.toString())
-        }.build()
+        val completedListSelected = browsePath == WEBTOON_BROWSE_PATH &&
+            filters.filterIsInstance<ListTypeFilter>().any { it.state == COMPLETED_LIST_INDEX }
+        val url = if (completedListSelected) {
+            val configuredUrl = preference.getString(PREF_COMPLETE_URL, "").orEmpty().trim()
+            buildCompletedListUrl(baseUrl, configuredUrl, page)
+        } else {
+            "$baseUrl/$browsePath".toHttpUrl().newBuilder().apply {
+                filters.filterIsInstance<UrlPartFilter>().forEach { filter ->
+                    filter.addToUrl(this)
+                }
+                setQueryParameter("pg", page.toString())
+            }.build()
+        }
 
         return GET(url, headers)
     }
@@ -336,25 +339,25 @@ open class Wolf(
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        if (completedList) {
+        addTabUrlPreference(
+            screen,
+            PREF_POPULAR_URL,
+            "인기 탭 주소",
+            "웹브라우저에서 인기 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 인기 목록을 사용합니다.",
+        )
+        addTabUrlPreference(
+            screen,
+            PREF_LATEST_URL,
+            "최신 탭 주소",
+            "웹브라우저에서 최신 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 최신 목록을 사용합니다.",
+        )
+        if (browsePath == WEBTOON_BROWSE_PATH) {
             addTabUrlPreference(
                 screen,
                 PREF_COMPLETE_URL,
                 "완결 탭 주소",
                 "웹브라우저에서 완결 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 완결 목록을 사용합니다.",
-            )
-        } else {
-            addTabUrlPreference(
-                screen,
-                PREF_POPULAR_URL,
-                "인기 탭 주소",
-                "웹브라우저에서 인기 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 인기 목록을 사용합니다.",
-            )
-            addTabUrlPreference(
-                screen,
-                PREF_LATEST_URL,
-                "최신 탭 주소",
-                "웹브라우저에서 최신 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 최신 목록을 사용합니다.",
+                COMPLETED_BROWSE_PATH,
             )
         }
 
@@ -378,6 +381,7 @@ open class Wolf(
         key: String,
         title: String,
         summaryText: String,
+        expectedPath: String = browsePath,
     ) {
         EditTextPreference(screen.context).apply {
             this.key = key
@@ -385,15 +389,13 @@ open class Wolf(
             summary = summaryText
             setOnPreferenceChangeListener { _, newValue ->
                 val value = (newValue as String).trim()
-                value.isEmpty() || isValidTabUrl(value)
+                value.isEmpty() || isValidTabUrl(value, expectedPath)
             }
         }.also(screen::addPreference)
     }
 
-    private fun isValidTabUrl(value: String): Boolean {
-        val url = value.toHttpUrlOrNull() ?: return false
-        return url.isHttps && url.host.matches(WFWF_HOST_REGEX) && url.encodedPath.trimEnd('/') == "/$browsePath"
-    }
+    private fun isValidTabUrl(value: String, expectedPath: String = browsePath): Boolean =
+        isValidWfwfTabUrl(value, expectedPath)
 
     private var domainNumber = ""
         get() {
@@ -538,6 +540,27 @@ private const val PREF_DOMAIN_NUM_DEFAULT = "domain_number_default"
 private const val PREF_POPULAR_URL = "popular_tab_url"
 private const val PREF_LATEST_URL = "latest_tab_url"
 private const val PREF_COMPLETE_URL = "complete_tab_url"
+private const val WEBTOON_BROWSE_PATH = "ing"
+private const val COMPLETED_BROWSE_PATH = "end"
+private const val COMPLETED_LIST_INDEX = 1
 private const val TELEGRAM_CHANNEL_URL = "https://t.me/s/wfwf_999"
 private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
 private val WFWF_HOST_REGEX = Regex("""^wfwf\d+\.com$""")
+
+internal fun isValidWfwfTabUrl(value: String, expectedPath: String): Boolean {
+    val url = value.toHttpUrlOrNull() ?: return false
+    return url.isHttps &&
+        url.host.matches(WFWF_HOST_REGEX) &&
+        url.encodedPath.trimEnd('/') == "/$expectedPath"
+}
+
+internal fun buildCompletedListUrl(baseUrl: String, configuredUrl: String, page: Int): HttpUrl {
+    val url = configuredUrl.ifBlank { "$baseUrl/$COMPLETED_BROWSE_PATH" }
+        .toHttpUrlOrNull()
+        ?.takeIf { isValidWfwfTabUrl(it.toString(), COMPLETED_BROWSE_PATH) }
+        ?: throw IOException("설정한 완결 탭 주소를 확인해주세요.")
+
+    return url.newBuilder()
+        .setQueryParameter("pg", page.toString())
+        .build()
+}

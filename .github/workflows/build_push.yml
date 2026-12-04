@@ -49,7 +49,7 @@ jobs:
               exit 1
             fi
           done
-          ./gradlew :src:ko:wolfdotcom:assembleRelease
+          ./gradlew :src:ko:wolfdotcom:testReleaseUnitTest :src:ko:wolfdotcom:assembleRelease
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

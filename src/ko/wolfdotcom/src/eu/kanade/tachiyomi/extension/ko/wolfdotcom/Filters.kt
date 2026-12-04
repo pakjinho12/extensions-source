@@ -48,5 +48,11 @@ class SortFilter(default: Int = 0) :
     }
 }
 
+class ListTypeFilter :
+    Filter.Select<String>(
+        "목록 구분",
+        arrayOf("연재", "완결"),
+    )
+
 val POPULAR = FilterList(SortFilter(1))
 val LATEST = FilterList(SortFilter(0))

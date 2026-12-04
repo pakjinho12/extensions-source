@@ -8,7 +8,6 @@ class WolfFactory : SourceFactory {
     override fun createSources() = listOf(
         Wolf("웹툰", "ing", "list", "view"), // webtoon
         Wolf("만화책", "cm", "cl", "cv"), // comic book
-        Wolf("완결", "end", "list", "view", completedList = true), // completed webtoons
         object : Wolf("포토툰", "pt", "list", "view") { // phototoon
             override fun getFilterList(): FilterList = FilterList()
 
