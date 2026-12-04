@@ -25,7 +25,7 @@ jobs:
 
       - name: Build wolfdotcom
         run: |
-          ./gradlew :src-ko-wolfdotcom:assembleDebug
+          ./gradlew :src:ko:wolfdotcom:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
