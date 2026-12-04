@@ -14,7 +14,7 @@ androidComponents {
             def variantName = variant.name.capitalize()
 
             def task = tasks.register("update${variantName}DomainNumber", UpdateDomainNumberTask) {
-                defaultDomainNumber.set(393)
+                defaultDomainNumber.set(552)
 
                 outputs.upToDateWhen { false }
             }
@@ -35,10 +35,18 @@ abstract class UpdateDomainNumberTask extends DefaultTask {
     @TaskAction
     void action() {
         def domainNumber = -1
-        def response = new URL("https://nicelink52.com/").text
-        def matcher = response =~ ~/https?:\/\/wfwf(\d+)\.com/
-        if (matcher) {
-            domainNumber = matcher[0][1]
+        def response = new URL("https://t.me/s/wfwf_999").text
+        def messages = response =~ /(?s)<div class="tgme_widget_message_text[^\"]*"[^>]*>(.*?)<\/div>/
+        def domainPattern = ~/https?:\/\/wfwf(\d+)\.com\/?/
+        def currentDomain = null
+        for (int i = messages.size() - 1; i >= 0 && currentDomain == null; i--) {
+            def matcher = messages[i][1] =~ domainPattern
+            if (matcher.find()) {
+                currentDomain = matcher.group(1)
+            }
+        }
+        if (currentDomain != null) {
+            domainNumber = currentDomain
             println("[Wolf.com] new domain number: $domainNumber")
         } else {
             domainNumber = defaultDomainNumber.get()

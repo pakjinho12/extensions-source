@@ -56,6 +56,9 @@ open class Wolf(
 
     private val preference: SharedPreferences by getPreferencesLazy()
 
+    @Volatile
+    private var lastDomainRefreshAt = 0L
+
     override fun fetchPopularManga(page: Int): Observable<MangasPage> = fetchSearchManga(page, "", POPULAR)
 
     override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = fetchSearchManga(page, "", LATEST)
@@ -328,7 +331,27 @@ open class Wolf(
         }
 
     private fun domainNumberInterceptor(chain: Interceptor.Chain): Response {
-        val request = chain.request()
+        val originalRequest = chain.request()
+        val isWfwfRequest = domainRegex.containsMatchIn(originalRequest.url.toString())
+        if (
+            isWfwfRequest &&
+                System.currentTimeMillis() - lastDomainRefreshAt >= DOMAIN_REFRESH_INTERVAL_MS
+        ) {
+            synchronized(this) {
+                if (System.currentTimeMillis() - lastDomainRefreshAt >= DOMAIN_REFRESH_INTERVAL_MS) {
+                    refreshDomainNumberFromChannel()
+                    lastDomainRefreshAt = System.currentTimeMillis()
+                }
+            }
+        }
+
+        val request = if (isWfwfRequest) {
+            originalRequest.newBuilder()
+                .url(originalRequest.url.newBuilder().host(baseUrl.toHttpUrl().host).build())
+                .build()
+        } else {
+            originalRequest
+        }
         val response = chain.proceed(request)
 
         val url = request.url.toString()
@@ -359,6 +382,26 @@ open class Wolf(
         return response
     }
 
+    private fun refreshDomainNumberFromChannel() {
+        try {
+            network.client.newCall(GET(TELEGRAM_CHANNEL_URL)).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Telegram returned HTTP ${response.code}")
+
+                val document = Jsoup.parse(response.body.string())
+                val currentNumber = document.select(".tgme_widget_message_text a[href]")
+                    .asReversed()
+                    .firstNotNullOfOrNull { link ->
+                        domainRegex.find(link.attr("href"))?.groupValues?.get(1)
+                    }
+                    ?: throw IOException("No WFWF domain found in Telegram channel")
+
+                domainNumber = currentNumber
+            }
+        } catch (e: Exception) {
+            Log.w(name, "Unable to refresh domain from Telegram; keeping the saved domain", e)
+        }
+    }
+
     private val domainRegex = Regex("""^https?://wfwf(\d+)\.com""")
 
     private fun refererInterceptor(chain: Interceptor.Chain): Response {
@@ -379,3 +422,5 @@ open class Wolf(
 
 private const val PREF_DOMAIN_NUM = "domain_number"
 private const val PREF_DOMAIN_NUM_DEFAULT = "domain_number_default"
+private const val TELEGRAM_CHANNEL_URL = "https://t.me/s/wfwf_999"
+private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
