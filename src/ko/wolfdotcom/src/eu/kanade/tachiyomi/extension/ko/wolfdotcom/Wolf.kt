@@ -37,6 +37,7 @@ open class Wolf(
     private val browsePath: String,
     private val entryPath: String,
     private val readerPath: String,
+    private val completedList: Boolean = false,
 ) : HttpSource(),
     ConfigurableSource {
 
@@ -47,7 +48,7 @@ open class Wolf(
     override val baseUrl: String
         get() = "https://wfwf$domainNumber.com"
 
-    override val supportsLatest = true
+    override val supportsLatest = !completedList
 
     override val client = network.client.newBuilder()
         .addInterceptor(::domainNumberInterceptor)
@@ -59,9 +60,17 @@ open class Wolf(
     @Volatile
     private var lastDomainRefreshAt = 0L
 
-    override fun fetchPopularManga(page: Int): Observable<MangasPage> = fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
+    override fun fetchPopularManga(page: Int): Observable<MangasPage> = if (completedList) {
+        fetchConfiguredTab(page, PREF_COMPLETE_URL, FilterList(), "완결")
+    } else {
+        fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
+    }
 
-    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = fetchConfiguredTab(page, PREF_LATEST_URL, LATEST, "최신")
+    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = if (completedList) {
+        Observable.just(MangasPage(emptyList(), false))
+    } else {
+        fetchConfiguredTab(page, PREF_LATEST_URL, LATEST, "최신")
+    }
 
     private var searchFilters: List<SearchFilter> = emptyList()
     private var filterParseError = false
@@ -327,18 +336,27 @@ open class Wolf(
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        addTabUrlPreference(
-            screen,
-            PREF_POPULAR_URL,
-            "인기 탭 주소",
-            "웹브라우저에서 인기 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 인기 목록을 사용합니다.",
-        )
-        addTabUrlPreference(
-            screen,
-            PREF_LATEST_URL,
-            "최신 탭 주소",
-            "웹브라우저에서 최신 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 최신 목록을 사용합니다.",
-        )
+        if (completedList) {
+            addTabUrlPreference(
+                screen,
+                PREF_COMPLETE_URL,
+                "완결 탭 주소",
+                "웹브라우저에서 완결 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 완결 목록을 사용합니다.",
+            )
+        } else {
+            addTabUrlPreference(
+                screen,
+                PREF_POPULAR_URL,
+                "인기 탭 주소",
+                "웹브라우저에서 인기 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 인기 목록을 사용합니다.",
+            )
+            addTabUrlPreference(
+                screen,
+                PREF_LATEST_URL,
+                "최신 탭 주소",
+                "웹브라우저에서 최신 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 최신 목록을 사용합니다.",
+            )
+        }
 
         EditTextPreference(screen.context).apply {
             key = PREF_DOMAIN_NUM
@@ -414,7 +432,7 @@ open class Wolf(
         val editor = preference.edit()
         var changed = false
 
-        listOf(PREF_POPULAR_URL, PREF_LATEST_URL).forEach { key ->
+        listOf(PREF_POPULAR_URL, PREF_LATEST_URL, PREF_COMPLETE_URL).forEach { key ->
             val savedUrl = preference.getString(key, "").orEmpty().toHttpUrlOrNull() ?: return@forEach
             if (savedUrl.host.matches(WFWF_HOST_REGEX) && savedUrl.host != currentHost) {
                 editor.putString(key, savedUrl.newBuilder().host(currentHost).build().toString())
@@ -519,6 +537,7 @@ private const val PREF_DOMAIN_NUM = "domain_number"
 private const val PREF_DOMAIN_NUM_DEFAULT = "domain_number_default"
 private const val PREF_POPULAR_URL = "popular_tab_url"
 private const val PREF_LATEST_URL = "latest_tab_url"
+private const val PREF_COMPLETE_URL = "complete_tab_url"
 private const val TELEGRAM_CHANNEL_URL = "https://t.me/s/wfwf_999"
 private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
 private val WFWF_HOST_REGEX = Regex("""^wfwf\d+\.com$""")
