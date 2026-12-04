@@ -37,14 +37,10 @@ open class Wolf(
     private val browsePath: String,
     private val entryPath: String,
     private val readerPath: String,
-    private val sourceId: Long? = null,
 ) : HttpSource(),
     ConfigurableSource {
 
     override val name = "늑대닷컴 - $name"
-
-    override val id: Long
-        get() = sourceId ?: super.id
 
     override val lang = "ko"
 
