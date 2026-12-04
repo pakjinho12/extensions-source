@@ -58,7 +58,7 @@ open class Wolf(
     private val preference: SharedPreferences by getPreferencesLazy()
 
     @Volatile
-    private var lastDomainRefreshAt = 0L
+    private var nextDomainRefreshAt = 0L
 
     override fun fetchPopularManga(page: Int): Observable<MangasPage> = fetchConfiguredTab(page, PREF_POPULAR_URL, POPULAR, "인기")
 
@@ -447,14 +447,13 @@ open class Wolf(
     private fun domainNumberInterceptor(chain: Interceptor.Chain): Response {
         val originalRequest = chain.request()
         val isWfwfRequest = domainRegex.containsMatchIn(originalRequest.url.toString())
-        if (
-            isWfwfRequest &&
-            System.currentTimeMillis() - lastDomainRefreshAt >= DOMAIN_REFRESH_INTERVAL_MS
-        ) {
+        if (isWfwfRequest && System.currentTimeMillis() >= nextDomainRefreshAt) {
             synchronized(this) {
-                if (System.currentTimeMillis() - lastDomainRefreshAt >= DOMAIN_REFRESH_INTERVAL_MS) {
-                    refreshDomainNumberFromChannel()
-                    lastDomainRefreshAt = System.currentTimeMillis()
+                val refreshStartedAt = System.currentTimeMillis()
+                if (refreshStartedAt >= nextDomainRefreshAt) {
+                    val refreshed = refreshDomainNumberFromChannel()
+                    val delay = if (refreshed) DOMAIN_REFRESH_INTERVAL_MS else DOMAIN_REFRESH_FAILURE_RETRY_MS
+                    nextDomainRefreshAt = refreshStartedAt + delay
                 }
             }
         }
@@ -496,23 +495,37 @@ open class Wolf(
         return response
     }
 
-    private fun refreshDomainNumberFromChannel() {
+    private fun refreshDomainNumberFromChannel(): Boolean {
         try {
-            network.client.newCall(GET(TELEGRAM_CHANNEL_URL)).execute().use { response ->
+            val request = GET(TELEGRAM_CHANNEL_URL).newBuilder()
+                .header("Cache-Control", "no-cache, no-store")
+                .header("Pragma", "no-cache")
+                .build()
+            network.client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("Telegram returned HTTP ${response.code}")
 
                 val document = Jsoup.parse(response.body.string())
-                val currentNumber = document.select(".tgme_widget_message_text a[href]")
+                val currentNumber = document.select(".tgme_widget_message_text")
                     .asReversed()
-                    .firstNotNullOfOrNull { link ->
-                        domainRegex.find(link.attr("href"))?.groupValues?.get(1)
+                    .firstNotNullOfOrNull { message ->
+                        message.select("a[href]")
+                            .asReversed()
+                            .firstNotNullOfOrNull { link ->
+                                domainRegex.find(link.attr("href"))?.groupValues?.get(1)
+                            }
+                            ?: domainNumberTextRegex.find(message.text())?.groupValues?.get(1)
                     }
                     ?: throw IOException("No WFWF domain found in Telegram channel")
 
-                domainNumber = currentNumber
+                if (domainNumber != currentNumber) {
+                    domainNumber = currentNumber
+                }
+                Log.i(name, "Refreshed domain number from Telegram: $currentNumber")
+                return true
             }
         } catch (e: Exception) {
             Log.w(name, "Unable to refresh domain from Telegram; keeping the saved domain", e)
+            return false
         }
     }
 
@@ -544,7 +557,9 @@ private const val COMPLETED_BROWSE_PATH = "end"
 private const val COMPLETED_LIST_INDEX = 1
 private const val TELEGRAM_CHANNEL_URL = "https://t.me/s/wfwf_999"
 private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
+private const val DOMAIN_REFRESH_FAILURE_RETRY_MS = 5 * 60 * 1000L
 private val WFWF_HOST_REGEX = Regex("""^wfwf\d+\.com$""")
+private val domainNumberTextRegex = Regex("""(?:https?://)?wfwf(\d+)\.com(?:/|\b|$)""", RegexOption.IGNORE_CASE)
 
 internal fun isValidWfwfTabUrl(value: String, expectedPath: String): Boolean {
     val url = value.toHttpUrlOrNull() ?: return false
