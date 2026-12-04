@@ -14,7 +14,6 @@ import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
@@ -335,7 +334,7 @@ open class Wolf(
         val isWfwfRequest = domainRegex.containsMatchIn(originalRequest.url.toString())
         if (
             isWfwfRequest &&
-                System.currentTimeMillis() - lastDomainRefreshAt >= DOMAIN_REFRESH_INTERVAL_MS
+            System.currentTimeMillis() - lastDomainRefreshAt >= DOMAIN_REFRESH_INTERVAL_MS
         ) {
             synchronized(this) {
                 if (System.currentTimeMillis() - lastDomainRefreshAt >= DOMAIN_REFRESH_INTERVAL_MS) {
