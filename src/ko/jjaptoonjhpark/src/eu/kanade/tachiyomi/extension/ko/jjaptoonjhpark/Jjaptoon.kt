@@ -264,17 +264,29 @@ class Jjaptoon :
     private var domainNumber = ""
         get() {
             if (field.isNotBlank()) return field
+
+            val resolverVersion = preferences.getInt(PREF_DOMAIN_RESOLVER_VERSION, 0)
+            if (resolverVersion < DOMAIN_RESOLVER_VERSION) {
+                field = DEFAULT_DOMAIN_NUMBER
+                preferences.edit()
+                    .putString(PREF_DOMAIN_NUMBER, field)
+                    .putInt(PREF_DOMAIN_RESOLVER_VERSION, DOMAIN_RESOLVER_VERSION)
+                    .apply()
+                updateSavedTabUrls()
+                return field
+            }
+
             val saved = preferences.getString(PREF_DOMAIN_NUMBER, DEFAULT_DOMAIN_NUMBER).orEmpty()
                 .filter(Char::isDigit)
-            field = if (saved.isBlank() || saved == LEGACY_DEFAULT_DOMAIN_NUMBER) DEFAULT_DOMAIN_NUMBER else saved
-            if (saved == LEGACY_DEFAULT_DOMAIN_NUMBER) {
-                preferences.edit().putString(PREF_DOMAIN_NUMBER, DEFAULT_DOMAIN_NUMBER).apply()
-            }
+            field = saved.ifBlank { DEFAULT_DOMAIN_NUMBER }
             return field
         }
         set(value) {
             val number = value.filter(Char::isDigit).ifBlank { return }
-            preferences.edit().putString(PREF_DOMAIN_NUMBER, number).apply()
+            preferences.edit()
+                .putString(PREF_DOMAIN_NUMBER, number)
+                .putInt(PREF_DOMAIN_RESOLVER_VERSION, DOMAIN_RESOLVER_VERSION)
+                .apply()
             field = number
             updateSavedTabUrls()
         }
@@ -378,8 +390,9 @@ class Jjaptoon :
 
     companion object {
         private const val DEFAULT_DOMAIN_NUMBER = "009"
-        private const val LEGACY_DEFAULT_DOMAIN_NUMBER = "004"
+        private const val DOMAIN_RESOLVER_VERSION = 1
         private const val PREF_DOMAIN_NUMBER = "jjaptoon_domain_number"
+        private const val PREF_DOMAIN_RESOLVER_VERSION = "jjaptoon_domain_resolver_version"
         private const val PREF_POPULAR_URL = "custom_popular_url"
         private const val PREF_LATEST_URL = "custom_latest_url"
         private const val OFFICIAL_ADDRESS_URL = "https://xn--kd6b44m.live/"
