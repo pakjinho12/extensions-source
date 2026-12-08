@@ -14,6 +14,17 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import keiyoushi.utils.getPreferencesLazy
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -161,16 +172,29 @@ class Jjaptoon :
         }
     }
 
-    override fun chapterListParse(response: Response): List<SChapter> = parseDocument(response)
-        .select("a[data-chapter-list-id]")
-        .mapNotNull { link ->
-            val chapterName = link.selectFirst("p")?.text()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            SChapter.create().apply {
-                url = link.attr("data-chapter-list-id")
-                name = chapterName
-                date_upload = parseUploadDate(link.select("p").getOrNull(1)?.text())
+    override fun chapterListParse(response: Response): List<SChapter> {
+        val document = parseDocument(response)
+        val legacyChapters = document.select("a[data-chapter-list-id]")
+            .mapNotNull { link ->
+                val chapterName = link.selectFirst("p")?.text()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                SChapter.create().apply {
+                    url = link.attr("data-chapter-list-id")
+                    name = chapterName
+                    date_upload = parseUploadDate(link.select("p").getOrNull(1)?.text())
+                }
             }
+        if (legacyChapters.isNotEmpty()) return legacyChapters
+
+        val mangaId = response.request.url.pathSegments.lastOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Manga ID not found in chapter-list URL")
+        val chapters = parseNuxtChapters(document, mangaId)
+            ?: throw IOException("Chapter data not found in the page response")
+        if (chapters.isNotEmpty() && chapters.none { it.url.startsWith("reader/") }) {
+            throw IOException("Chapter data could not be parsed from the page response")
         }
+        return chapters
+    }
 
     override fun pageListParse(response: Response): List<Page> = parseDocument(response)
         .select("div[data-reader-image] img")
@@ -181,7 +205,11 @@ class Jjaptoon :
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/comics/${manga.url}"
 
-    override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/chapters/${chapter.url}"
+    override fun getChapterUrl(chapter: SChapter): String = if (chapter.url.startsWith("reader/")) {
+        "$baseUrl/${chapter.url}"
+    } else {
+        "$baseUrl/chapters/${chapter.url}"
+    }
 
     override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
 
@@ -386,6 +414,90 @@ class Jjaptoon :
         }
     }
 
+    private fun parseNuxtChapters(document: Document, mangaId: String): List<SChapter>? {
+        val payloadText = document.selectFirst("script#__NUXT_DATA__")?.data()
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        val payload = runCatching { Json.parseToJsonElement(payloadText).jsonArray }
+            .getOrNull()
+            ?: throw IOException("Invalid Nuxt chapter payload")
+        val nuxtPayload = NuxtPayload(payload)
+        val root = payload.getOrNull(1)?.jsonObjectOrNull() ?: return null
+        val data = nuxtPayload.resolveReference(root["data"])?.jsonObjectOrNull() ?: return null
+        val comicState = data["comic-detail:$mangaId"]?.jsonObjectOrNull() ?: return null
+        val entries = comicState["chapters"]?.jsonArrayOrNull() ?: return null
+
+        val chapters = entries.mapNotNull { entry ->
+            val chapter = entry.jsonObjectOrNull() ?: return@mapNotNull null
+            val ord = chapter["ord"]?.jsonPrimitiveOrNull()?.intOrNull ?: return@mapNotNull null
+            val name = chapter["name"]?.jsonPrimitiveOrNull()?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+                ?: return@mapNotNull null
+            val uploadTime = chapter["pubTime"]?.jsonPrimitiveOrNull()?.longOrNull
+                ?: chapter["ct"]?.jsonPrimitiveOrNull()?.longOrNull
+                ?: 0L
+
+            SChapter.create().apply {
+                url = "reader/$mangaId/$ord"
+                this.name = name
+                chapter_number = ord.toFloat()
+                date_upload = if (uploadTime in 1 until UNIX_SECONDS_CUTOFF) uploadTime * 1_000 else uploadTime
+            }
+        }
+
+        if (entries.isNotEmpty() && chapters.isEmpty()) {
+            throw IOException("No valid chapters found in the Nuxt chapter payload")
+        }
+        return chapters
+    }
+
+    private class NuxtPayload(private val nodes: JsonArray) {
+        private val cache = mutableMapOf<Int, JsonElement>()
+        private val resolving = mutableSetOf<Int>()
+
+        fun resolveReference(value: JsonElement?): JsonElement? {
+            val index = value?.jsonPrimitiveOrNull()?.intOrNull ?: return null
+            return resolve(index)
+        }
+
+        private fun resolve(index: Int): JsonElement {
+            if (index !in nodes.indices) return JsonNull
+            cache[index]?.let { return it }
+            if (!resolving.add(index)) return JsonNull
+
+            val value = nodes[index]
+            val resolved = when (value) {
+                is JsonObject -> JsonObject(value.mapValues { (_, child) -> resolveChild(child) })
+                is JsonArray -> {
+                    val tag = (value.firstOrNull() as? JsonPrimitive)?.contentOrNull
+                    if (tag != null && tag in REACTIVE_TAGS && value.size > 1) {
+                        resolveChild(value[1])
+                    } else {
+                        JsonArray(value.map(::resolveChild))
+                    }
+                }
+                else -> value
+            }
+
+            resolving.remove(index)
+            cache[index] = resolved
+            return resolved
+        }
+
+        private fun resolveChild(value: JsonElement): JsonElement {
+            val primitive = value as? JsonPrimitive ?: return value
+            if (primitive.isString || primitive.booleanOrNull != null) return primitive
+            val reference = primitive.intOrNull ?: return primitive
+            return if (reference in nodes.indices) resolve(reference) else primitive
+        }
+    }
+
+    private fun JsonElement?.jsonObjectOrNull(): JsonObject? = this as? JsonObject
+
+    private fun JsonElement?.jsonArrayOrNull(): JsonArray? = this as? JsonArray
+
+    private fun JsonElement?.jsonPrimitiveOrNull(): JsonPrimitive? = this as? JsonPrimitive
+
     private fun isJjaptoonHost(host: String): Boolean = JjaptoonHostRegex.matches(host)
 
     companion object {
@@ -398,6 +510,9 @@ class Jjaptoon :
         private const val OFFICIAL_ADDRESS_URL = "https://xn--kd6b44m.live/"
         private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val DOMAIN_REFRESH_FAILURE_RETRY_MS = 5 * 60 * 1000L
+        private const val UNIX_SECONDS_CUTOFF = 100_000_000_000L
+
+        private val REACTIVE_TAGS = setOf("ShallowReactive", "Reactive", "ShallowRef", "Ref")
 
         private val JjaptoonHostRegex = Regex("""^(?:(?:www|prod)\.)?jjaptoon\d+\.com$""", RegexOption.IGNORE_CASE)
         private val PROD_DOMAIN_REGEX = Regex("""^prod\.jjaptoon(\d+)\.com$""", RegexOption.IGNORE_CASE)
