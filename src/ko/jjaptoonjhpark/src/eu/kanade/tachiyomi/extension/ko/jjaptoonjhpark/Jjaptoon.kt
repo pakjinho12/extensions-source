@@ -421,7 +421,7 @@ class Jjaptoon :
         val payload = runCatching { Json.parseToJsonElement(payloadText).jsonArray }
             .getOrNull()
             ?: throw IOException("Invalid Nuxt chapter payload")
-        val nuxtPayload = NuxtPayload(payload)
+        val nuxtPayload = NuxtPayloadResolver(payload)
         val root = payload.getOrNull(1)?.jsonObjectOrNull() ?: return null
         val data = nuxtPayload.resolveReference(root["data"])?.jsonObjectOrNull() ?: return null
         val comicState = data["comic-detail:$mangaId"]?.jsonObjectOrNull() ?: return null
@@ -451,47 +451,6 @@ class Jjaptoon :
         return chapters
     }
 
-    private class NuxtPayload(private val nodes: JsonArray) {
-        private val cache = mutableMapOf<Int, JsonElement>()
-        private val resolving = mutableSetOf<Int>()
-
-        fun resolveReference(value: JsonElement?): JsonElement? {
-            val index = (value as? JsonPrimitive)?.intOrNull ?: return null
-            return resolve(index)
-        }
-
-        private fun resolve(index: Int): JsonElement {
-            if (index !in nodes.indices) return JsonNull
-            cache[index]?.let { return it }
-            if (!resolving.add(index)) return JsonNull
-
-            val value = nodes[index]
-            val resolved = when (value) {
-                is JsonObject -> JsonObject(value.mapValues { (_, child) -> resolveChild(child) })
-                is JsonArray -> {
-                    val tag = (value.firstOrNull() as? JsonPrimitive)?.contentOrNull
-                    if (tag != null && tag in REACTIVE_TAGS && value.size > 1) {
-                        resolveChild(value[1])
-                    } else {
-                        JsonArray(value.map(::resolveChild))
-                    }
-                }
-                else -> value
-            }
-
-            resolving.remove(index)
-            cache[index] = resolved
-            return resolved
-        }
-
-        private fun resolveChild(value: JsonElement): JsonElement {
-            val primitive = value as? JsonPrimitive ?: return value
-            if (primitive.isString || primitive.booleanOrNull != null) return primitive
-            val reference = primitive.intOrNull ?: return primitive
-            return if (reference in nodes.indices) resolve(reference) else primitive
-        }
-    }
-
     private fun JsonElement?.jsonObjectOrNull(): JsonObject? = this as? JsonObject
 
     private fun JsonElement?.jsonArrayOrNull(): JsonArray? = this as? JsonArray
@@ -512,11 +471,54 @@ class Jjaptoon :
         private const val DOMAIN_REFRESH_FAILURE_RETRY_MS = 5 * 60 * 1000L
         private const val UNIX_SECONDS_CUTOFF = 100_000_000_000L
 
-        private val REACTIVE_TAGS = setOf("ShallowReactive", "Reactive", "ShallowRef", "Ref")
-
         private val JjaptoonHostRegex = Regex("""^(?:(?:www|prod)\.)?jjaptoon\d+\.com$""", RegexOption.IGNORE_CASE)
         private val PROD_DOMAIN_REGEX = Regex("""^prod\.jjaptoon(\d+)\.com$""", RegexOption.IGNORE_CASE)
         private val RAW_DOMAIN_REGEX = Regex("""https?://prod\.jjaptoon(\d+)\.com(?:/|["'\s<]|$)""", RegexOption.IGNORE_CASE)
         private val RELEASE_DAYS = setOf("월", "화", "수", "목", "금", "토", "일")
+    }
+}
+
+internal class NuxtPayloadResolver(private val nodes: JsonArray) {
+    private val cache = mutableMapOf<Int, JsonElement>()
+    private val resolving = mutableSetOf<Int>()
+
+    fun resolveReference(value: JsonElement?): JsonElement? {
+        val index = (value as? JsonPrimitive)?.intOrNull ?: return null
+        return resolve(index)
+    }
+
+    private fun resolve(index: Int): JsonElement {
+        if (index !in nodes.indices) return JsonNull
+        cache[index]?.let { return it }
+        if (!resolving.add(index)) return JsonNull
+
+        val value = nodes[index]
+        val resolved = when (value) {
+            is JsonObject -> JsonObject(value.mapValues { (_, child) -> resolveChild(child) })
+            is JsonArray -> {
+                val tag = (value.firstOrNull() as? JsonPrimitive)?.contentOrNull
+                if (tag != null && tag in REACTIVE_TAGS && value.size > 1) {
+                    resolveChild(value[1])
+                } else {
+                    JsonArray(value.map(::resolveChild))
+                }
+            }
+            else -> value
+        }
+
+        resolving.remove(index)
+        cache[index] = resolved
+        return resolved
+    }
+
+    private fun resolveChild(value: JsonElement): JsonElement {
+        val primitive = value as? JsonPrimitive ?: return value
+        if (primitive.isString || primitive.booleanOrNull != null) return primitive
+        val reference = primitive.intOrNull ?: return primitive
+        return if (reference in nodes.indices) resolve(reference) else primitive
+    }
+
+    private companion object {
+        val REACTIVE_TAGS = setOf("ShallowReactive", "Reactive", "ShallowRef", "Ref")
     }
 }
