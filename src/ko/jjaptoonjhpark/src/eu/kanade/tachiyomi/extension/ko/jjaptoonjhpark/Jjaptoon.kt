@@ -1,0 +1,394 @@
+package eu.kanade.tachiyomi.extension.ko.jjaptoonjhpark
+
+import android.content.SharedPreferences
+import android.util.Log
+import androidx.preference.EditTextPreference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.asObservableSuccess
+import eu.kanade.tachiyomi.source.ConfigurableSource
+import eu.kanade.tachiyomi.source.model.FilterList
+import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.online.HttpSource
+import keiyoushi.utils.getPreferencesLazy
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
+import okhttp3.Request
+import okhttp3.Response
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import rx.Observable
+import java.io.IOException
+import java.text.ParseException
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+
+class Jjaptoon :
+    HttpSource(),
+    ConfigurableSource {
+
+    override val id: Long = 6837144494333473508L
+
+    override val name = "짭툰"
+
+    override val lang = "ko"
+
+    override val baseUrl: String
+        get() = "https://prod.jjaptoon$domainNumber.com"
+
+    override val supportsLatest = true
+
+    override val client = network.client.newBuilder()
+        .addInterceptor(::domainInterceptor)
+        .addNetworkInterceptor(::refererInterceptor)
+        .build()
+
+    private val preferences: SharedPreferences by getPreferencesLazy()
+
+    @Volatile
+    private var nextDomainRefreshAt = 0L
+
+    override fun fetchPopularManga(page: Int): Observable<MangasPage> = fetchTabPage(
+        page = page,
+        preferenceKey = PREF_POPULAR_URL,
+        defaultUrl = defaultTabUrl(page, popular = true),
+    )
+
+    override fun fetchLatestUpdates(page: Int): Observable<MangasPage> = fetchTabPage(
+        page = page,
+        preferenceKey = PREF_LATEST_URL,
+        defaultUrl = defaultTabUrl(page, popular = false),
+    )
+
+    private fun fetchTabPage(page: Int, preferenceKey: String, defaultUrl: HttpUrl): Observable<MangasPage> {
+        val url = configuredTabUrl(preferenceKey, defaultUrl, page)
+        return client.newCall(GET(url.toString()))
+            .asObservableSuccess()
+            .map(::parseBrowsePage)
+    }
+
+    override fun popularMangaRequest(page: Int): Request = GET(defaultTabUrl(page, popular = true).toString())
+
+    override fun popularMangaParse(response: Response): MangasPage = parseBrowsePage(response)
+
+    override fun latestUpdatesRequest(page: Int): Request = GET(defaultTabUrl(page, popular = false).toString())
+
+    override fun latestUpdatesParse(response: Response): MangasPage = parseBrowsePage(response)
+
+    override fun getFilterList(): FilterList = getFilters()
+
+    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+        if (query.isNotBlank()) {
+            val url = "$baseUrl/search".toHttpUrl().newBuilder()
+                .addQueryParameter("q", query.trim())
+                .build()
+            return GET(url.toString())
+        }
+
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            filters.filterIsInstance<UriPartFilter>().forEach { filter ->
+                filter.value?.let { addQueryParameter(filter.param, it) }
+            }
+            if (page > 1) addQueryParameter("comicsPage", page.toString())
+        }.build()
+        return GET(url.toString())
+    }
+
+    override fun searchMangaParse(response: Response): MangasPage = parseBrowsePage(response, search = true)
+
+    private fun parseBrowsePage(response: Response, search: Boolean = false): MangasPage {
+        val document = parseDocument(response)
+        val cards = if (search) {
+            document.select("a[href^=/comics/]:has(h3)")
+        } else {
+            document.select("section[data-pagination-scroll-target] a[href^=/comics/]")
+                .ifEmpty { document.select("a[href^=/comics/]:has(h2), a[href^=/comics/]:has(h3)") }
+        }
+        val mangas = cards.mapNotNull(::mangaFromCard)
+        val requestedPage = response.request.url.queryParameter("comicsPage")?.toIntOrNull() ?: 1
+        val hasNextPage = !search && document.select("a[href*=comicsPage=]").any { link ->
+            link.absUrl("href").toHttpUrlOrNull()?.queryParameter("comicsPage") == (requestedPage + 1).toString()
+        }
+        return MangasPage(mangas, hasNextPage)
+    }
+
+    private fun mangaFromCard(card: Element): SManga? {
+        val path = card.attr("href").trimEnd('/')
+        val id = path.substringAfterLast('/').takeIf { it.isNotBlank() } ?: return null
+        val title = card.selectFirst("h2, h3")?.text()?.takeIf { it.isNotBlank() } ?: return null
+        return SManga.create().apply {
+            url = id
+            this.title = title
+            thumbnail_url = card.selectFirst("img")?.let { image ->
+                image.absUrl("src").ifEmpty { image.absUrl("data-src") }.takeIf { it.isNotBlank() }
+            }
+        }
+    }
+
+    override fun mangaDetailsParse(response: Response): SManga {
+        val document = parseDocument(response)
+        val heading = document.selectFirst("h1") ?: throw IOException("Manga title not found")
+        val header = heading.parent() ?: heading
+        val badges = header.selectFirst("> div")?.select("span")?.map { it.text() }.orEmpty()
+        val facts = header.selectFirst("p:contains(작가) + div")
+        val id = response.request.url.pathSegments.lastOrNull().orEmpty()
+        val description = buildList {
+            facts?.selectFirst("span")?.text()?.takeIf { it.isNotBlank() }?.let(::add)
+            facts?.selectFirst("span:contains(출처) strong")?.text()?.takeIf { it.isNotBlank() }?.let(::add)
+            document.selectFirst("h2:containsOwn(작품 소개) + p")?.text()?.takeIf { it.isNotBlank() }?.let(::add)
+        }.joinToString("\n\n")
+
+        return SManga.create().apply {
+            url = id
+            title = heading.text()
+            author = header.selectFirst("p:contains(작가) span")?.text()
+            thumbnail_url = document.selectFirst("img[src*=/covers/]")?.absUrl("src")
+            this.description = description.takeIf { it.isNotBlank() }
+            genre = badges.drop(1).filterNot { it in RELEASE_DAYS }.joinToString().takeIf { it.isNotBlank() }
+            status = when (badges.firstOrNull()) {
+                "연재" -> SManga.ONGOING
+                "완결" -> SManga.COMPLETED
+                "휴재" -> SManga.ON_HIATUS
+                else -> SManga.UNKNOWN
+            }
+        }
+    }
+
+    override fun chapterListParse(response: Response): List<SChapter> = parseDocument(response)
+        .select("a[data-chapter-list-id]")
+        .mapNotNull { link ->
+            val chapterName = link.selectFirst("p")?.text()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            SChapter.create().apply {
+                url = link.attr("data-chapter-list-id")
+                name = chapterName
+                date_upload = parseUploadDate(link.select("p").getOrNull(1)?.text())
+            }
+        }
+
+    override fun pageListParse(response: Response): List<Page> = parseDocument(response)
+        .select("div[data-reader-image] img")
+        .mapIndexedNotNull { index, image ->
+            val imageUrl = image.absUrl("data-original").ifEmpty { image.absUrl("src") }
+            if (imageUrl.isBlank()) null else Page(index, imageUrl = imageUrl)
+        }
+
+    override fun getMangaUrl(manga: SManga): String = "$baseUrl/comics/${manga.url}"
+
+    override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/chapters/${chapter.url}"
+
+    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        EditTextPreference(screen.context).apply {
+            key = PREF_DOMAIN_NUMBER
+            title = "도메인 번호 (jjaptoon###.com)"
+            summary = "현재 주소: ${baseUrl.removePrefix("https://")}\n숫자만 입력하세요. 공식 주소 안내 페이지에서 자동으로 갱신됩니다."
+            setDefaultValue(DEFAULT_DOMAIN_NUMBER)
+            setOnPreferenceChangeListener { _, newValue ->
+                val value = newValue.toString().filter(Char::isDigit)
+                if (value.isBlank() || value.length > 6) {
+                    false
+                } else {
+                    domainNumber = value
+                    false
+                }
+            }
+        }.also(screen::addPreference)
+
+        addTabUrlPreference(
+            screen,
+            PREF_POPULAR_URL,
+            "인기 탭 주소",
+            "웹브라우저에서 인기 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 인기 목록을 사용합니다.",
+            defaultTabUrl(1, popular = true).toString(),
+        )
+        addTabUrlPreference(
+            screen,
+            PREF_LATEST_URL,
+            "최신 탭 주소",
+            "웹브라우저에서 최신 목록을 선택한 전체 주소를 입력하세요. 비워두면 기본 최신 목록을 사용합니다.",
+            defaultTabUrl(1, popular = false).toString(),
+        )
+    }
+
+    private fun addTabUrlPreference(
+        screen: PreferenceScreen,
+        key: String,
+        title: String,
+        summaryText: String,
+        defaultValue: String,
+    ) {
+        EditTextPreference(screen.context).apply {
+            this.key = key
+            this.title = title
+            summary = summaryText
+            setDefaultValue(defaultValue)
+            setOnPreferenceChangeListener { _, newValue ->
+                val value = newValue.toString().trim()
+                value.isEmpty() || isValidTabUrl(value)
+            }
+        }.also(screen::addPreference)
+    }
+
+    private fun isValidTabUrl(value: String): Boolean {
+        val url = value.toHttpUrlOrNull() ?: return false
+        return url.scheme == "https" && isJjaptoonHost(url.host)
+    }
+
+    private fun configuredTabUrl(key: String, defaultUrl: HttpUrl, page: Int): HttpUrl {
+        val savedUrl = preferences.getString(key, "").orEmpty().trim().toHttpUrlOrNull()
+            ?.takeIf { isJjaptoonHost(it.host) }
+            ?: defaultUrl
+        val current = baseUrl.toHttpUrl()
+        return savedUrl.newBuilder()
+            .scheme(current.scheme)
+            .host(current.host)
+            .port(current.port)
+            .removeAllQueryParameters("comicsPage")
+            .apply { if (page > 1) addQueryParameter("comicsPage", page.toString()) }
+            .build()
+    }
+
+    private fun defaultTabUrl(page: Int, popular: Boolean): HttpUrl = baseUrl.toHttpUrl().newBuilder().apply {
+        if (popular) addQueryParameter("selectedSort", "popular")
+        if (page > 1) addQueryParameter("comicsPage", page.toString())
+    }.build()
+
+    private var domainNumber = ""
+        get() {
+            if (field.isNotBlank()) return field
+            val saved = preferences.getString(PREF_DOMAIN_NUMBER, DEFAULT_DOMAIN_NUMBER).orEmpty()
+                .filter(Char::isDigit)
+            field = if (saved.isBlank() || saved == LEGACY_DEFAULT_DOMAIN_NUMBER) DEFAULT_DOMAIN_NUMBER else saved
+            if (saved == LEGACY_DEFAULT_DOMAIN_NUMBER) {
+                preferences.edit().putString(PREF_DOMAIN_NUMBER, DEFAULT_DOMAIN_NUMBER).apply()
+            }
+            return field
+        }
+        set(value) {
+            val number = value.filter(Char::isDigit).ifBlank { return }
+            preferences.edit().putString(PREF_DOMAIN_NUMBER, number).apply()
+            field = number
+            updateSavedTabUrls()
+        }
+
+    private fun updateSavedTabUrls() {
+        val newHost = baseUrl.toHttpUrl().host
+        val editor = preferences.edit()
+        var changed = false
+        listOf(PREF_POPULAR_URL, PREF_LATEST_URL).forEach { key ->
+            val savedUrl = preferences.getString(key, "").orEmpty().toHttpUrlOrNull() ?: return@forEach
+            if (isJjaptoonHost(savedUrl.host) && savedUrl.host != newHost) {
+                editor.putString(key, savedUrl.newBuilder().host(newHost).build().toString())
+                changed = true
+            }
+        }
+        if (changed) editor.apply()
+    }
+
+    private fun domainInterceptor(chain: Interceptor.Chain): Response {
+        val original = chain.request()
+        if (isJjaptoonHost(original.url.host) && System.currentTimeMillis() >= nextDomainRefreshAt) {
+            synchronized(this) {
+                val startedAt = System.currentTimeMillis()
+                if (startedAt >= nextDomainRefreshAt) {
+                    val refreshed = refreshDomainFromLandingPage()
+                    val delay = if (refreshed) DOMAIN_REFRESH_INTERVAL_MS else DOMAIN_REFRESH_FAILURE_RETRY_MS
+                    nextDomainRefreshAt = startedAt + delay
+                }
+            }
+        }
+
+        val current = baseUrl.toHttpUrl()
+        val request = if (isJjaptoonHost(original.url.host)) {
+            original.newBuilder()
+                .url(original.url.newBuilder().scheme(current.scheme).host(current.host).port(current.port).build())
+                .build()
+        } else {
+            original
+        }
+        return chain.proceed(request)
+    }
+
+    private fun refreshDomainFromLandingPage(): Boolean {
+        try {
+            val request = GET(OFFICIAL_ADDRESS_URL).newBuilder()
+                .header("Cache-Control", "no-cache, no-store")
+                .header("Pragma", "no-cache")
+                .build()
+            network.client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Address page returned HTTP ${response.code}")
+                val html = response.body?.string().orEmpty()
+                val document = Jsoup.parse(html, OFFICIAL_ADDRESS_URL)
+                val currentNumber = document.select("a[href]")
+                    .asReversed()
+                    .firstNotNullOfOrNull { link ->
+                        val url = link.absUrl("href").toHttpUrlOrNull() ?: return@firstNotNullOfOrNull null
+                        if (url.scheme != "https") return@firstNotNullOfOrNull null
+                        PROD_DOMAIN_REGEX.matchEntire(url.host)?.groupValues?.getOrNull(1)
+                    }
+                    ?: RAW_DOMAIN_REGEX.find(html)?.groupValues?.getOrNull(1)
+                    ?: throw IOException("No prod.jjaptoon<number>.com address found")
+
+                if (currentNumber.length > 6) throw IOException("Invalid domain number")
+                if (domainNumber != currentNumber) domainNumber = currentNumber
+                Log.i(name, "Refreshed domain number from the official address page: $currentNumber")
+                return true
+            }
+        } catch (e: Exception) {
+            Log.w(name, "Unable to refresh domain from the official address page; keeping the saved domain", e)
+            return false
+        }
+    }
+
+    private fun refererInterceptor(chain: Interceptor.Chain): Response {
+        val request = chain.request().newBuilder()
+            .header("Referer", "$baseUrl/")
+            .header("Origin", baseUrl)
+            .build()
+        return chain.proceed(request)
+    }
+
+    private fun parseDocument(response: Response): Document {
+        val body = response.body ?: throw IOException("Empty response body")
+        return Jsoup.parse(body.byteStream(), null, response.request.url.toString())
+    }
+
+    private fun parseUploadDate(value: String?): Long {
+        if (value.isNullOrBlank()) return 0L
+        val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).apply {
+            isLenient = false
+            timeZone = TimeZone.getTimeZone("Asia/Seoul")
+        }
+        return try {
+            formatter.parse(value.trim())?.time ?: 0L
+        } catch (_: ParseException) {
+            0L
+        }
+    }
+
+    private fun isJjaptoonHost(host: String): Boolean = JjaptoonHostRegex.matches(host)
+
+    companion object {
+        private const val DEFAULT_DOMAIN_NUMBER = "009"
+        private const val LEGACY_DEFAULT_DOMAIN_NUMBER = "004"
+        private const val PREF_DOMAIN_NUMBER = "jjaptoon_domain_number"
+        private const val PREF_POPULAR_URL = "custom_popular_url"
+        private const val PREF_LATEST_URL = "custom_latest_url"
+        private const val OFFICIAL_ADDRESS_URL = "https://xn--kd6b44m.live/"
+        private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
+        private const val DOMAIN_REFRESH_FAILURE_RETRY_MS = 5 * 60 * 1000L
+
+        private val JjaptoonHostRegex = Regex("""^(?:(?:www|prod)\.)?jjaptoon\d+\.com$""", RegexOption.IGNORE_CASE)
+        private val PROD_DOMAIN_REGEX = Regex("""^prod\.jjaptoon(\d+)\.com$""", RegexOption.IGNORE_CASE)
+        private val RAW_DOMAIN_REGEX = Regex("""https?://prod\.jjaptoon(\d+)\.com(?:/|["'\s<]|$)""", RegexOption.IGNORE_CASE)
+        private val RELEASE_DAYS = setOf("월", "화", "수", "목", "금", "토", "일")
+    }
+}
