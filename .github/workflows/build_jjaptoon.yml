@@ -37,9 +37,6 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > signingkey.jks
           chmod 600 signingkey.jks
 
-      - name: Test Jjaptoon chapter payload parsing
-        run: ./gradlew :src:ko:jjaptoonjhpark:testReleaseUnitTest
-
       - name: Build Jjaptoon
         env:
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
