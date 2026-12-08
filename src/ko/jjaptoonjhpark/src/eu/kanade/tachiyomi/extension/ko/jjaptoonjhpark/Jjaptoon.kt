@@ -456,7 +456,7 @@ class Jjaptoon :
         private val resolving = mutableSetOf<Int>()
 
         fun resolveReference(value: JsonElement?): JsonElement? {
-            val index = value?.jsonPrimitiveOrNull()?.intOrNull ?: return null
+            val index = (value as? JsonPrimitive)?.intOrNull ?: return null
             return resolve(index)
         }
 
