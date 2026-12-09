@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.ko.jjaptoonjhpark
 
 import android.content.SharedPreferences
+import android.util.Base64
 import android.util.Log
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
@@ -29,17 +30,24 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import rx.Observable
 import java.io.IOException
+import java.security.KeyFactory
 import java.text.ParseException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.security.spec.X509EncodedKeySpec
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class Jjaptoon :
     HttpSource(),
@@ -196,7 +204,19 @@ class Jjaptoon :
         return chapters
     }
 
-    override fun pageListParse(response: Response): List<Page> = parseDocument(response)
+    override fun fetchPageList(chapter: SChapter): Observable<List<Page>> = client.newCall(pageListRequest(chapter))
+        .asObservableSuccess()
+        .map { response ->
+            response.use {
+                val document = parseDocument(it)
+                val legacyPages = parseLegacyPageList(document)
+                if (legacyPages.isNotEmpty()) legacyPages else parseNuxtPageList(document, chapter)
+            }
+        }
+
+    override fun pageListParse(response: Response): List<Page> = parseLegacyPageList(parseDocument(response))
+
+    private fun parseLegacyPageList(document: Document): List<Page> = document
         .select("div[data-reader-image] img")
         .mapIndexedNotNull { index, image ->
             val imageUrl = image.absUrl("data-original").ifEmpty { image.absUrl("src") }
@@ -415,15 +435,7 @@ class Jjaptoon :
     }
 
     private fun parseNuxtChapters(document: Document, mangaId: String): List<SChapter>? {
-        val payloadText = document.selectFirst("script#__NUXT_DATA__")?.data()
-            ?.takeIf { it.isNotBlank() }
-            ?: return null
-        val payload = runCatching { Json.parseToJsonElement(payloadText).jsonArray }
-            .getOrNull()
-            ?: throw IOException("Invalid Nuxt chapter payload")
-        val nuxtPayload = NuxtPayloadResolver(payload)
-        val root = payload.getOrNull(1)?.jsonObjectOrNull() ?: return null
-        val data = nuxtPayload.resolveReference(root["data"])?.jsonObjectOrNull() ?: return null
+        val data = parseNuxtData(document) ?: return null
         val comicState = data["comic-detail:$mangaId"]?.jsonObjectOrNull() ?: return null
         val entries = comicState["chapters"]?.jsonArrayOrNull() ?: return null
 
@@ -451,6 +463,129 @@ class Jjaptoon :
         return chapters
     }
 
+    private fun parseNuxtData(document: Document): JsonObject? {
+        val payloadText = document.selectFirst("script#__NUXT_DATA__")?.data()
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        val payload = runCatching { Json.parseToJsonElement(payloadText).jsonArray }
+            .getOrNull()
+            ?: throw IOException("Invalid Nuxt page payload")
+        val root = payload.getOrNull(1)?.jsonObjectOrNull() ?: return null
+        return NuxtPayloadResolver(payload).resolveReference(root["data"])?.jsonObjectOrNull()
+    }
+
+    private fun parseNuxtPageList(document: Document, chapter: SChapter): List<Page> {
+        val chapterParts = chapter.url.removePrefix("reader/").split('/')
+        if (!chapter.url.startsWith("reader/") || chapterParts.size != 2) {
+            throw IOException("Unsupported reader chapter URL")
+        }
+        val mangaId = chapterParts[0]
+        val ord = chapterParts[1].toIntOrNull() ?: throw IOException("Invalid reader chapter number")
+        val data = parseNuxtData(document) ?: throw IOException("Reader data not found in the page response")
+        val readerState = data["reader-start:$mangaId/$ord"]?.jsonObjectOrNull()
+            ?: throw IOException("Reader chapter data not found")
+        val item = readerState["chapter"]?.jsonObjectOrNull()
+            ?: throw IOException("Reader chapter metadata not found")
+        val contentDir = item["contentDir"]?.jsonPrimitiveOrNull()?.contentOrNull
+            ?.trim()?.trim('/')?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Chapter image directory not found")
+        val pageCount = item["dirRan"]?.jsonPrimitiveOrNull()?.intOrNull
+            ?.takeIf { it in 1..MAX_CHAPTER_PAGES }
+            ?: throw IOException("Invalid chapter image count")
+        val extensions = imageExtensions(
+            item["dirPre"]?.jsonPrimitiveOrNull()?.contentOrNull,
+            item["sorParams"]?.jsonPrimitiveOrNull()?.contentOrNull,
+            pageCount,
+        )
+        val imageDirectory = if (contentDir.startsWith("cartoon/")) contentDir else "cartoon/$contentDir"
+        val keys = extensions.mapIndexed { index, extension -> "$imageDirectory/${index + 1}.$extension" }
+        val signedUrls = getSignedImageUrls(document, keys)
+        return signedUrls.mapIndexed { index, url -> Page(index, imageUrl = url) }
+    }
+
+    private fun imageExtensions(format: String?, sorParams: String?, count: Int): List<String> {
+        val normalized = format.orEmpty().trim().lowercase(Locale.ROOT).removePrefix(".")
+        if (normalized == "mixed") {
+            val formats = runCatching {
+                sorParams?.let { Json.parseToJsonElement(it).jsonObjectOrNull() }
+                    ?.get("image_formats")?.jsonArrayOrNull()
+                    ?.map { it.jsonPrimitiveOrNull()?.contentOrNull.orEmpty().lowercase(Locale.ROOT) }
+            }.getOrNull()
+            if (formats?.size == count && formats.all { it in IMAGE_EXTENSIONS }) return formats
+            throw IOException("Chapter image format list is invalid")
+        }
+        val extension = normalized.takeIf { it in IMAGE_EXTENSIONS } ?: "webp"
+        return List(count) { extension }
+    }
+
+    private fun getSignedImageUrls(document: Document, keys: List<String>): List<String> {
+        val rawHtml = document.outerHtml()
+        val publicKey = configValue(rawHtml, "pubkey") ?: throw IOException("Image signing key not found")
+        val aesKey = configValue(rawHtml, "aesKey")?.let { Base64.decode(it, Base64.DEFAULT) }
+            ?: throw IOException("Image encryption key not found")
+        val aesIv = configValue(rawHtml, "aesIv")?.let { Base64.decode(it, Base64.DEFAULT) }
+            ?: throw IOException("Image encryption IV not found")
+
+        val publicKeySpec = X509EncodedKeySpec(Base64.decode(publicKey, Base64.DEFAULT))
+        val signingCipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        signingCipher.init(Cipher.ENCRYPT_MODE, KeyFactory.getInstance("RSA").generatePublic(publicKeySpec))
+        val sign = Base64.encodeToString(signingCipher.doFinal("cartoon".toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        val encryptionKey = SecretKeySpec(aesKey, "AES")
+        val iv = IvParameterSpec(aesIv)
+        val signedUrls = mutableListOf<String>()
+
+        keys.chunked(SIGNING_BATCH_SIZE).forEach { batch ->
+            val plainBody = JsonArray(batch.map(::JsonPrimitive)).toString()
+            val encryptCipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                init(Cipher.ENCRYPT_MODE, encryptionKey, iv)
+            }
+            val encryptedBody = Base64.encodeToString(
+                encryptCipher.doFinal(plainBody.toByteArray(Charsets.UTF_8)),
+                Base64.NO_WRAP,
+            )
+            val requestBody = JsonObject(mapOf("val" to JsonPrimitive(encryptedBody)))
+                .toString()
+                .toRequestBody(JSON_MEDIA_TYPE)
+            val request = Request.Builder()
+                .url("$baseUrl/api/file/visitsign")
+                .header("os", "pc")
+                .header("sign", sign)
+                .post(requestBody)
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Image signing request returned HTTP ${response.code}")
+                val envelope = runCatching { Json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject }
+                    .getOrNull()
+                    ?: throw IOException("Invalid image signing response")
+                if (envelope["code"]?.jsonPrimitiveOrNull()?.intOrNull != 200) {
+                    throw IOException("Image signing service rejected the request")
+                }
+                val encryptedData = envelope["data"]?.jsonPrimitiveOrNull()?.contentOrNull
+                    ?: throw IOException("Image signing response has no data")
+                val decryptCipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                    init(Cipher.DECRYPT_MODE, encryptionKey, iv)
+                }
+                val decrypted = decryptCipher.doFinal(Base64.decode(encryptedData, Base64.DEFAULT))
+                val signedData = runCatching {
+                    Json.parseToJsonElement(String(decrypted, Charsets.UTF_8)).jsonObject
+                }.getOrNull() ?: throw IOException("Invalid signed image data")
+                val urls = signedData["data"]?.jsonArrayOrNull()
+                    ?.mapNotNull { it.jsonPrimitiveOrNull()?.contentOrNull }
+                    ?: throw IOException("Signed image list not found")
+                if (urls.size != batch.size || urls.any { it.isBlank() }) {
+                    throw IOException("Image signing service returned an incomplete list")
+                }
+                signedUrls.addAll(urls)
+            }
+        }
+
+        return signedUrls
+    }
+
+    private fun configValue(html: String, name: String): String? =
+        Regex("""${Regex.escape(name)}\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+
     private fun JsonElement?.jsonObjectOrNull(): JsonObject? = this as? JsonObject
 
     private fun JsonElement?.jsonArrayOrNull(): JsonArray? = this as? JsonArray
@@ -470,7 +605,11 @@ class Jjaptoon :
         private const val DOMAIN_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val DOMAIN_REFRESH_FAILURE_RETRY_MS = 5 * 60 * 1000L
         private const val UNIX_SECONDS_CUTOFF = 100_000_000_000L
+        private const val MAX_CHAPTER_PAGES = 2_000
+        private const val SIGNING_BATCH_SIZE = 20
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        private val IMAGE_EXTENSIONS = setOf("avif", "bmp", "gif", "jpg", "jpeg", "png", "webp")
         private val JjaptoonHostRegex = Regex("""^(?:(?:www|prod)\.)?jjaptoon\d+\.com$""", RegexOption.IGNORE_CASE)
         private val PROD_DOMAIN_REGEX = Regex("""^prod\.jjaptoon(\d+)\.com$""", RegexOption.IGNORE_CASE)
         private val RAW_DOMAIN_REGEX = Regex("""https?://prod\.jjaptoon(\d+)\.com(?:/|["'\s<]|$)""", RegexOption.IGNORE_CASE)

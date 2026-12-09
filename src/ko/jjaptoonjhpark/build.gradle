@@ -1,7 +1,7 @@
 ext {
     extName = 'Jjaptoon'
     extClass = '.JjaptoonFactory'
-    extVersionCode = 14
+    extVersionCode = 15
     isNsfw = true
 }
 
@@ -10,8 +10,8 @@ apply plugin: "kei.plugins.extension.legacy"
 android {
     defaultConfig {
         applicationIdSuffix = "ko.jjaptoonjhpark"
-        versionCode = 14
-        versionName = "1.5.3"
+        versionCode = 15
+        versionName = "1.5.4"
         manifestPlaceholders += [appName: "Tachiyomi: 짭툰"]
     }
 }
