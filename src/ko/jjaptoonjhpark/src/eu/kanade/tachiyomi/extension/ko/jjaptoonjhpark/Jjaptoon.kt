@@ -40,11 +40,11 @@ import org.jsoup.nodes.Element
 import rx.Observable
 import java.io.IOException
 import java.security.KeyFactory
+import java.security.spec.X509EncodedKeySpec
 import java.text.ParseException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
-import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -583,8 +583,7 @@ class Jjaptoon :
         return signedUrls
     }
 
-    private fun configValue(html: String, name: String): String? =
-        Regex("""${Regex.escape(name)}\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+    private fun configValue(html: String, name: String): String? = Regex("""${Regex.escape(name)}\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
 
     private fun JsonElement?.jsonObjectOrNull(): JsonObject? = this as? JsonObject
 
