@@ -219,6 +219,8 @@ class Jjaptoon :
             }
         }
 
+    override fun pageListRequest(chapter: SChapter): Request = GET(getChapterUrl(chapter))
+
     override fun pageListParse(response: Response): List<Page> = parseLegacyPageList(parseDocument(response))
 
     private fun parseLegacyPageList(document: Document): List<Page> = document
