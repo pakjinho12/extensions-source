@@ -123,6 +123,10 @@ class Jjaptoon :
 
     override fun searchMangaParse(response: Response): MangasPage = parseBrowsePage(response, search = true)
 
+    override fun mangaDetailsRequest(manga: SManga): Request = GET(mangaPageUrl(manga.url))
+
+    override fun chapterListRequest(manga: SManga): Request = GET(mangaPageUrl(manga.url))
+
     private fun parseBrowsePage(response: Response, search: Boolean = false): MangasPage {
         val document = parseDocument(response)
         val cards = if (search) {
@@ -224,7 +228,13 @@ class Jjaptoon :
             if (imageUrl.isBlank()) null else Page(index, imageUrl = imageUrl)
         }
 
-    override fun getMangaUrl(manga: SManga): String = "$baseUrl/comics/${manga.url}"
+    override fun getMangaUrl(manga: SManga): String = mangaPageUrl(manga.url)
+
+    private fun mangaPageUrl(mangaUrl: String): String {
+        val mangaId = mangaUrl.toHttpUrlOrNull()?.pathSegments?.lastOrNull()
+            ?: mangaUrl.substringBefore('?').trimEnd('/').substringAfterLast('/')
+        return "$baseUrl/comics/$mangaId"
+    }
 
     override fun getChapterUrl(chapter: SChapter): String = if (chapter.url.startsWith("reader/")) {
         "$baseUrl/${chapter.url}"
